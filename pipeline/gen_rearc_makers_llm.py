@@ -117,6 +117,10 @@ parser.add_argument("--task_feedback_file", type=str, default=None,
                     help="JSON mapping task IDs to human feedback and operation constraints")
 parser.add_argument("--write_only_valid", action="store_true",
                     help="Do not write a candidate unless validation succeeds")
+parser.add_argument("--bbox_only", action="store_true",
+                    help="Every selection must be a plain [r,c,h,w] rectangle: no sel_of / "
+                         "{'cells': ...} and no empty 'continue the grab' selections. For "
+                         "a dataset a bbox-native policy can reproduce exactly.")
 args = parser.parse_args()
 
 if args.attempts < 1:
@@ -698,6 +702,30 @@ Output ONLY the three functions in a single ```python``` block. No prose.
 # which exists only for these 400 tasks — also works on a task we have never seen.
 # _extract_code() reads the first ```python block, so a "RULE:" preamble is safe.
 # Swapped in for the no-prose line when --rule_first is set (see process_task).
+# --bbox_only: appended after the whole system prompt so it wins over every earlier
+# statement about selections (the base prompt teaches mask selections via sel_of).
+_BBOX_ONLY_OVERRIDE = """
+
+BBOX-ONLY OVERRIDE — this section replaces every earlier statement about how a
+selection is written:
+- EVERY selection is a plain rectangle `[r, c, h, w]` of four ints (h and w are offsets:
+  height-1 and width-1). Do NOT use `sel_of`, do NOT emit `{"cells": ...}`, and do NOT
+  emit an empty selection: any of these is rejected.
+- Why: the policy that replays your trajectory can output one rectangle per step and
+  nothing else. So choose operations whose rectangle acts on what you mean, and still
+  choose that rectangle from what is visible at the step, never from O.
+- Move / Rotate / Flip act on the WHOLE rectangle, background included, and clear it from
+  the background. Use them only when a rectangle contains the object and nothing but
+  background. There is no "grab once, then continue with an empty selection": every Move
+  step carries a non-empty rectangle, so re-select the rectangle at the object's current
+  position at each step and repair whatever that leaves behind.
+- The rule "when the rule is a translation, move the object" applies only where a
+  rectangle can isolate the object. Where it cannot, reach the grid with Color,
+  FloodFill, Paste and the other rectangle-friendly ops instead of dragging neighbours.
+- Everything else above (trajectory objective, no hidden answer in the selection, the
+  required last op Submit = 34, code only) still holds.
+"""
+
 _NO_PROSE_LINE = (
     "Output ONLY the three functions in a single ```python``` block. No prose."
 )
@@ -1104,6 +1132,11 @@ def _validate(
         if len(ops) != len(sels):
             return False, f"example {i+1}: len mismatch ops/sels"
         def _sel_ok(op, s):
+            if args.bbox_only:
+                # a bbox-native policy emits one rectangle per step: a dict selection
+                # (including the empty "continue the grab" one) cannot be replayed
+                return (not isinstance(s, dict) and len(s) == 4
+                        and all(isinstance(v, (int, np.integer)) for v in s))
             if isinstance(s, dict):
                 cells = s.get("cells")
                 if cells == []:
@@ -1541,6 +1574,8 @@ def process_task(tid: str) -> str:
                 "--rule_first: expected no-prose line not found in SYSTEM_PROMPT"
             )
         system_prompt = system_prompt.replace(_NO_PROSE_LINE, _RULE_FIRST_CONTRACT)
+    if args.bbox_only:
+        system_prompt = system_prompt + _BBOX_ONLY_OVERRIDE
     user = _user_prompt(tid, src, pairs)
 
     if args.dry_run:
